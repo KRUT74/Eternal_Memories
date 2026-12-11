@@ -1,6 +1,6 @@
 "use client"
 
-import type { VoiceStatus } from "../lib/voice/useVoiceConversation"
+import { PATIENCE, type Patience, type VoiceStatus } from "../lib/voice/useVoiceConversation"
 
 const LABELS: Record<Exclude<VoiceStatus, "idle">, string> = {
   connecting: "Opening the line…",
@@ -16,6 +16,10 @@ interface VoiceBarProps {
   hint?: string | null
   /** Microphone input level, 0 to 1. */
   level: number
+  /** They paused and it's waiting a moment in case they carry on. */
+  holding?: boolean
+  patience: Patience
+  onPatienceChange: (patience: Patience) => void
   onEnd: () => void
 }
 
@@ -23,7 +27,7 @@ interface VoiceBarProps {
 const BARS = [0.45, 0.75, 1, 0.75, 0.45]
 
 /** Replaces the text box during a voice conversation. */
-export default function VoiceBar({ status, partial, hint, level, onEnd }: VoiceBarProps) {
+export default function VoiceBar({ status, partial, hint, level, holding, patience, onPatienceChange, onEnd }: VoiceBarProps) {
   const color = status === "listening" ? "var(--teal)" : "var(--star)"
   return (
     <div className="flex items-center gap-4 rounded-2xl border border-star/40 bg-[#0e1426] p-3 pl-4" role="group" aria-label="Voice conversation">
@@ -35,7 +39,7 @@ export default function VoiceBar({ status, partial, hint, level, onEnd }: VoiceB
 
       <div className="min-w-0 flex-1" aria-live="polite">
         <p className="font-mono text-xs tracking-wide" style={{ color }}>
-          {LABELS[status]}
+          {status === "listening" && holding ? "Still listening… take your time" : LABELS[status]}
         </p>
         {hint && !partial ? (
           <p className="text-sm text-[#f7dca4]">{hint}</p>
@@ -64,6 +68,22 @@ export default function VoiceBar({ status, partial, hint, level, onEnd }: VoiceB
           ))}
         </div>
       )}
+
+      <label className="shrink-0">
+        <span className="sr-only">How long to wait when you pause</span>
+        <select
+          value={patience}
+          onChange={(e) => onPatienceChange(e.target.value as Patience)}
+          title="How long to wait when you pause"
+          className="rounded-xl border border-line bg-[#0e1426] px-2 py-2 text-sm text-text hover:bg-surface-raised"
+        >
+          {(Object.keys(PATIENCE) as Patience[]).map((key) => (
+            <option key={key} value={key}>
+              {PATIENCE[key].label}
+            </option>
+          ))}
+        </select>
+      </label>
 
       <button
         type="button"
