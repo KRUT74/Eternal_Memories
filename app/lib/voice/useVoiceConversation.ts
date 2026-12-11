@@ -7,13 +7,38 @@ import type { SendOptions } from "../useChat"
 
 export type VoiceStatus = "idle" | "connecting" | "listening" | "thinking" | "speaking"
 
+/** How long a pause it waits through before replying. */
+export type Patience = "quick" | "relaxed" | "patient"
+
+// silenceSecs: the pause after which Scribe treats a stretch of speech as ended.
+// holdMs: a further wait before replying, in case they carry on; longer when the
+// words so far sound unfinished ("…and", "um"). Speech in that time joins the same message.
+export const PATIENCE: Record<Patience, { label: string; silenceSecs: number; holdMs: number; unfinishedHoldMs: number }> = {
+  quick: { label: "Quick", silenceSecs: 1.0, holdMs: 300, unfinishedHoldMs: 1500 },
+  relaxed: { label: "Relaxed", silenceSecs: 1.6, holdMs: 800, unfinishedHoldMs: 2500 },
+  patient: { label: "Patient", silenceSecs: 2.4, holdMs: 1200, unfinishedHoldMs: 3500 },
+}
+const PATIENCE_KEY = "em_voice_patience"
+
+function storedPatience(): Patience {
+  try {
+    const value = localStorage.getItem(PATIENCE_KEY)
+    if (value === "quick" || value === "relaxed" || value === "patient") return value
+  } catch {
+    // Storage blocked: use the default.
+  }
+  return "relaxed"
+}
+
+/** Words that usually mean more is coming: "and…", "because…", "um…". */
+const UNFINISHED = /(\b(and|but|so|because|or|then|um+|uh+|erm*|like|i mean|you know)|[,…:]|\.\.\.)$/i
+const soundsUnfinished = (text: string) => UNFINISHED.test(text.trim().replace(/(?<!\.)[.!]+$/, "").trim())
+
 interface VoiceOptions {
   send: (text: string, options: SendOptions) => Promise<string | null>
 }
 
-// How long a pause ends your turn. Long enough for a breath mid-sentence.
-const END_OF_TURN_SILENCE_SECS = 1.0
-// Words heard while the companion is talking before it stops to listen (barge-in).
+// Words heard while the companion is preparing or speaking a reply before it stops to listen.
 const BARGE_IN_WORDS = 2
 // Voice mode switches itself off after this long with nothing said.
 const IDLE_TIMEOUT_MS = 60_000
@@ -64,6 +89,9 @@ export function useVoiceConversation({ send }: VoiceOptions) {
   const [hint, setHint] = useState<string | null>(null)
   /** Microphone input level, 0 to 1, for the meter in the voice bar. */
   const [level, setLevel] = useState(0)
+  const [patience, setPatienceState] = useState<Patience>("relaxed")
+  /** They paused: waiting a moment in case they carry on before replying. */
+  const [holding, setHolding] = useState(false)
 
   const statusRef = useRef<VoiceStatus>("idle")
   const connectionRef = useRef<RealtimeConnection | null>(null)
@@ -76,6 +104,10 @@ export function useVoiceConversation({ send }: VoiceOptions) {
   // Our own tap on the microphone, separate from Scribe's, to measure input level.
   const meterRef = useRef<{ stream: MediaStream; context: AudioContext; timer: ReturnType<typeof setInterval> } | null>(null)
   const peakRmsRef = useRef(0)
+  const patienceRef = useRef<Patience>("relaxed")
+  // What they've said so far this turn, across pauses, and the timer that sends it.
+  const pendingRef = useRef("")
+  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const sendRef = useRef(send)
   useEffect(() => {
     sendRef.current = send
@@ -89,6 +121,12 @@ export function useVoiceConversation({ send }: VoiceOptions) {
   const clearIdleTimer = () => {
     if (idleTimerRef.current) clearTimeout(idleTimerRef.current)
     idleTimerRef.current = null
+  }
+
+  const clearHold = () => {
+    if (holdTimerRef.current) clearTimeout(holdTimerRef.current)
+    holdTimerRef.current = null
+    setHolding(false)
   }
 
   const clearHint = () => {
@@ -131,6 +169,8 @@ export function useVoiceConversation({ send }: VoiceOptions) {
     turnRef.current++
     clearIdleTimer()
     clearHint()
+    clearHold()
+    pendingRef.current = ""
     stopMeter()
     const connection = connectionRef.current
     connectionRef.current = null
@@ -159,6 +199,8 @@ export function useVoiceConversation({ send }: VoiceOptions) {
   const connectRef = useRef<() => Promise<boolean>>(async () => false)
 
   const listen = useCallback(() => {
+    pendingRef.current = ""
+    clearHold()
     setPartial("")
     setStatus("listening")
     armIdleTimer()
@@ -192,6 +234,19 @@ export function useVoiceConversation({ send }: VoiceOptions) {
     [listen],
   )
 
+  /** Sends everything said this turn as one message. */
+  const sendPending = () => {
+    holdTimerRef.current = null
+    setHolding(false)
+    const text = pendingRef.current.trim()
+    pendingRef.current = ""
+    if (text && statusRef.current === "listening") void handleUtteranceRef.current(text)
+  }
+  const handleUtteranceRef = useRef(handleUtterance)
+  useEffect(() => {
+    handleUtteranceRef.current = handleUtterance
+  }, [handleUtterance])
+
   const connect = useCallback(async (): Promise<boolean> => {
     const res = await fetch("/api/voice/token", { cache: "no-store" })
     const data = await res.json().catch(() => ({}))
@@ -206,7 +261,7 @@ export function useVoiceConversation({ send }: VoiceOptions) {
       token: data.token,
       modelId: data.modelId,
       commitStrategy: CommitStrategy.VAD,
-      vadSilenceThresholdSecs: END_OF_TURN_SILENCE_SECS,
+      vadSilenceThresholdSecs: PATIENCE[patienceRef.current].silenceSecs,
       microphone: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     })
     connectionRef.current = connection
@@ -222,21 +277,37 @@ export function useVoiceConversation({ send }: VoiceOptions) {
         heardAnythingRef.current = true
         clearHint()
       }
-      if (statusRef.current === "speaking" && wordCount(text) >= BARGE_IN_WORDS) {
-        // The user is talking over the reply: stop speaking and listen.
+      if ((statusRef.current === "speaking" || statusRef.current === "thinking") && wordCount(text) >= BARGE_IN_WORDS) {
+        // They're still talking: drop the reply that's on its way or playing, and listen.
+        // A reply already written stays in the chat; it just isn't spoken.
         turnRef.current++
         queueRef.current?.stop()
         setStatus("listening")
       }
       if (statusRef.current === "listening") {
-        setPartial(text)
+        if (text.trim() && holdTimerRef.current) {
+          // They carried on after a pause: keep the turn open, with a safety net in
+          // case Scribe never closes this stretch (e.g. it was only a noise).
+          clearHold()
+          const { silenceSecs, unfinishedHoldMs } = PATIENCE[patienceRef.current]
+          holdTimerRef.current = setTimeout(sendPending, silenceSecs * 1000 + unfinishedHoldMs)
+        }
+        setPartial([pendingRef.current, text].filter((t) => t.trim()).join(" "))
         armIdleTimer()
       }
     })
     connection.on(RealtimeEvents.COMMITTED_TRANSCRIPT, (message) => {
       if (connectionRef.current !== connection) return
       const text = (message.text ?? "").trim()
-      if (text && statusRef.current === "listening") void handleUtterance(text)
+      if (!text || statusRef.current !== "listening") return
+      // A pause ended this stretch of speech. Wait a moment before replying, longer
+      // if it sounds unfinished; speaking again in that time keeps the turn going.
+      pendingRef.current = [pendingRef.current, text].filter(Boolean).join(" ")
+      setPartial(pendingRef.current)
+      clearHold()
+      const { holdMs, unfinishedHoldMs } = PATIENCE[patienceRef.current]
+      setHolding(true)
+      holdTimerRef.current = setTimeout(sendPending, soundsUnfinished(pendingRef.current) ? unfinishedHoldMs : holdMs)
     })
     connection.on(RealtimeEvents.AUTH_ERROR, () => stop("Voice session expired. Tap the microphone to start again."))
     connection.on(RealtimeEvents.QUOTA_EXCEEDED, () => stop("Voice is unavailable right now. You can keep typing."))
@@ -250,7 +321,7 @@ export function useVoiceConversation({ send }: VoiceOptions) {
       }
     })
     return true
-  }, [handleUtterance, listen, armIdleTimer, stop])
+  }, [listen, armIdleTimer, stop])
 
   useEffect(() => {
     connectRef.current = connect
@@ -274,6 +345,9 @@ export function useVoiceConversation({ send }: VoiceOptions) {
     const meterContext = new AudioContext()
     void meterContext.resume().catch(() => {})
 
+    const saved = storedPatience()
+    patienceRef.current = saved
+    setPatienceState(saved)
     setStatus("connecting")
     heardAnythingRef.current = false
     clearHint()
@@ -342,5 +416,17 @@ export function useVoiceConversation({ send }: VoiceOptions) {
   // Release the microphone if the component goes away mid-conversation.
   useEffect(() => () => stop(), [stop])
 
-  return { status, partial, hint, level, error, clearError: () => setError(null), start, stop }
+  /** Changes how long it waits; mid-conversation it reconnects so Scribe uses the new pause. */
+  const setPatience = useCallback((next: Patience) => {
+    patienceRef.current = next
+    setPatienceState(next)
+    try {
+      localStorage.setItem(PATIENCE_KEY, next)
+    } catch {
+      // Storage blocked: the choice lasts until the page is closed.
+    }
+    if (statusRef.current === "listening" && !pendingRef.current) void connectRef.current()
+  }, [])
+
+  return { status, partial, hint, level, error, clearError: () => setError(null), start, stop, patience, setPatience, holding }
 }

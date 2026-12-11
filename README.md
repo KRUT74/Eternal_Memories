@@ -125,7 +125,10 @@ Design notes that came from testing:
 
 - The browser streams the microphone to ElevenLabs Scribe v2 Realtime using a single-use token
   minted by the server, so the API key never reaches the browser. Voice activity detection
-  ends your turn after about one second of silence.
+  ends a stretch of speech after a pause (1.6 s by default), then the app waits a moment longer
+  (2.5 s if it ends on "and", "um" and the like) in case you carry on, joining everything into
+  one message. A Quick / Relaxed / Patient setting in the voice bar adjusts both, and talking
+  while a reply is being prepared stops it from being spoken.
 - The transcript goes through the same `/api/chat` pipeline as typed messages, in a voice
   mode that asks for short, Markdown-free replies.
 - As the reply streams, it is cut into sentences. Each one is synthesised by ElevenLabs Flash
@@ -190,7 +193,7 @@ pnpm test:e2e:live   # opt-in: real Claude, Supabase and ElevenLabs (a few cents
 node --env-file=.env.local scripts/memory-eval/run.mjs baseline|upgrade|tidy   # memory recall test
 ```
 
-- **Mocked suite (44 tests).** Covers the chat flow, the opening greeting, recalled and new memory chips, forgetting,
+- **Mocked suite (48 tests).** Covers the chat flow, the opening greeting, recalled and new memory chips, forgetting,
   pinning, the "Always in mind" group, tidy-up undo, email and face sign-in (with Chrome's
   virtual authenticator), limits, the phone drawer, specific microphone errors, a full
   hands-free voice turn against a mocked Scribe socket, and axe WCAG 2.2 A/AA scans with no
