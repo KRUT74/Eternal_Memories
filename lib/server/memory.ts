@@ -9,6 +9,17 @@ import { supabase } from "./supabase"
 export const CATEGORIES = ["person", "health", "routine", "place", "preference", "plan", "other"] as const
 export type Category = (typeof CATEGORIES)[number]
 
+/**
+ * The model occasionally answers with a category outside the list ("pet"). Parsed
+ * as plain text and mapped here, so one odd word files the memory under "other"
+ * instead of failing the whole extraction and losing every fact in it.
+ */
+export function toCategory(value: string | null | undefined): Category {
+  const normalised = value?.trim().toLowerCase()
+  return CATEGORIES.find((c) => c === normalised) ?? "other"
+}
+export const CATEGORY_FIELD = z.string().describe(`One of: ${CATEGORIES.join(", ")}.`)
+
 export interface Memory {
   id: string
   content: string
@@ -187,7 +198,7 @@ const ExtractionSchema = z.object({
   memories: z.array(
     z.object({
       content: z.string().describe("One durable fact about the user, as a short third-person sentence."),
-      category: z.enum(CATEGORIES),
+      category: CATEGORY_FIELD,
       subject: z.string().nullable().describe("Who or what it is about, e.g. 'Leo' or 'Mixa'; null if it's about the user generally."),
       core: z.boolean().describe("True if it would matter in almost any conversation."),
       replaces_id: z
@@ -281,7 +292,7 @@ export async function extractAndStore(
         content: fact.content,
         embedding: embeddings[i],
         source_message_id: sourceMessageId,
-        category: fact.category,
+        category: toCategory(fact.category),
         subject: fact.subject?.trim() || null,
         is_core: fact.core || carried.is_core,
         pinned: carried.pinned,

@@ -3,7 +3,7 @@ import { z } from "zod"
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod"
 import { anthropic, MEMORY_MODEL } from "./anthropic"
 import { embed } from "./embed"
-import { CATEGORIES, retireMemories, type Category, type Memory } from "./memory"
+import { CATEGORY_FIELD, retireMemories, toCategory, type Category, type Memory } from "./memory"
 import { supabase } from "./supabase"
 import { checkSpendAllowed, estimateCost, recordUsage } from "./usage"
 
@@ -39,7 +39,7 @@ const OperationsSchema = z.object({
       op: z.enum(["merge", "update", "retire", "core"]),
       refs: z.array(z.number().int()).describe("The [n] numbers of the memories this operation is about."),
       content: z.string().nullable().describe("merge/update: the new single sentence. Otherwise null."),
-      category: z.enum(CATEGORIES).nullable(),
+      category: CATEGORY_FIELD.nullable(),
       subject: z.string().nullable(),
       core: z.boolean().nullable().describe("core: whether the memory should be core. merge: whether the result is core."),
       reason: z.string().describe("A few plain words for the person, e.g. 'Leo moved to Lisbon'."),
@@ -141,7 +141,7 @@ export async function runTidy(userId: string, ipHash: string): Promise<TidyRun> 
           user_id: userId,
           content,
           embedding,
-          category: op.category ?? mostCommon(targets.map((t) => t.category)),
+          category: op.category ? toCategory(op.category) : mostCommon(targets.map((t) => t.category)),
           subject: op.subject?.trim() || targets.find((t) => t.subject)?.subject || null,
           is_core: op.core ?? targets.some((t) => t.is_core),
         })
